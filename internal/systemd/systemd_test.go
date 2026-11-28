@@ -1,6 +1,8 @@
 package systemd
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -120,5 +122,57 @@ func TestRenderServiceResourceLimits(t *testing.T) {
 	// They belong in [Service]; systemd ignores them under [Unit].
 	if svc := unit[strings.Index(unit, "[Service]"):]; !strings.Contains(svc, "Nice=19") {
 		t.Errorf("limits must sit in [Service], got:\n%s", unit)
+	}
+}
+
+// pruneStaleUnits removes only unit files that belong to the fleet AND are not
+// in keep: other fleets' units, non-unit files and current loops survive.
+// (systemctl stop/disable fail harmlessly in the test environment — the calls
+// are best-effort by design and their errors are ignored.)
+func TestPruneStaleUnits(t *testing.T) {
+	dir := t.TempDir()
+	files := []string{
+		"fleet-ogx-og_news_post.service", // current loop, in keep
+		"fleet-ogx-og_news_post.timer",   // current loop, in keep
+		"fleet-ogx-og_share.service",     // retired loop -> stale
+		"fleet-ogx-og_share.timer",       // retired loop -> stale
+		"fleet-ogx-report.timer",         // loop dropped its schedule -> stale timer
+		"fleet-other-og_share.timer",     // another fleet entirely -> untouched
+		"fleet-ogx-notes.txt",            // not a unit file -> untouched
+	}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := map[string]bool{
+		"fleet-ogx-og_news_post.service": true,
+		"fleet-ogx-og_news_post.timer":   true,
+	}
+	pruned := pruneStaleUnits(dir, "ogx", keep, false)
+
+	want := map[string]bool{
+		"fleet-ogx-og_share.service": true,
+		"fleet-ogx-og_share.timer":   true,
+		"fleet-ogx-report.timer":     true,
+	}
+	if len(pruned) != len(want) {
+		t.Errorf("pruned = %v, want exactly %v", pruned, want)
+	}
+	for _, p := range pruned {
+		if !want[p] {
+			t.Errorf("unexpected pruned unit %q", p)
+		}
+		if _, err := os.Stat(filepath.Join(dir, p)); !os.IsNotExist(err) {
+			t.Errorf("stale unit %q still on disk", p)
+		}
+	}
+	for _, survivor := range []string{
+		"fleet-ogx-og_news_post.service", "fleet-ogx-og_news_post.timer",
+		"fleet-other-og_share.timer", "fleet-ogx-notes.txt",
+	} {
+		if _, err := os.Stat(filepath.Join(dir, survivor)); err != nil {
+			t.Errorf("survivor %q was removed", survivor)
+		}
 	}
 }

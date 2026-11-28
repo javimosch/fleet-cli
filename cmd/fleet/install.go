@@ -56,7 +56,8 @@ func cmdInstall(args []string) int {
 		Binary:    bin,
 		System:    system,
 	}
-	if err := systemd.Install(fleet, opts); err != nil {
+	pruned, err := systemd.Install(fleet, opts)
+	if err != nil {
 		failCode(90, "resource_unavailable", fmt.Sprintf("install units: %v", err), "inspect systemd availability and permissions")
 	}
 
@@ -68,6 +69,7 @@ func cmdInstall(args []string) int {
 	outputJSON(map[string]interface{}{
 		"fleet":       fleetName,
 		"units":       paths,
+		"pruned":      pruned,
 		"started":     !noStart,
 		"system_wide": system,
 	})

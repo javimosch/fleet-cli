@@ -21,16 +21,22 @@ type Options struct {
 	User      string
 }
 
-// Install renders and enables timers for a fleet.
-func Install(fleet *config.Fleet, opts Options) error {
+// Install renders and enables timers for a fleet. It also prunes stale units:
+// a loop that was renamed, removed or unscheduled leaves its unit files behind
+// otherwise, and a leftover timer keeps firing the old loop forever (found on
+// rbm22 2026-11-28: open-ground-x's retired og_share timer was still armed to
+// fire alongside its replacement hours after the loop was removed from
+// fleet.yml). Returns the base names of any pruned units.
+func Install(fleet *config.Fleet, opts Options) ([]string, error) {
 	dir, err := unitDir(opts.System)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return nil, err
 	}
 
+	keep := map[string]bool{}
 	for _, loop := range fleet.Loops {
 		if loop.Schedule == "" && len(loop.On) == 0 && loop.Mode != "daemon" {
 			continue
@@ -38,23 +44,59 @@ func Install(fleet *config.Fleet, opts Options) error {
 		name := unitName(fleet.Name, loop.Name)
 		service := renderService(name, opts, fleet.Name, loop)
 		if err := os.WriteFile(filepath.Join(dir, name+".service"), []byte(service), 0o644); err != nil {
-			return err
+			return nil, err
 		}
+		keep[name+".service"] = true
 
 		if loop.Schedule == "" {
 			continue
 		}
 		trigger, err := renderTimerTrigger(loop.Schedule)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		timer := renderTimer(name, trigger, loop)
 		if err := os.WriteFile(filepath.Join(dir, name+".timer"), []byte(timer), 0o644); err != nil {
-			return err
+			return nil, err
 		}
+		keep[name+".timer"] = true
 	}
 
-	return reload(opts.System)
+	pruned := pruneStaleUnits(dir, fleet.Name, keep, opts.System)
+
+	return pruned, reload(opts.System)
+}
+
+// pruneStaleUnits removes fleet-<fleet>-* unit files that are not in keep —
+// leftovers of loops that were renamed, removed or made unscheduled. Each one
+// is stopped and disabled best-effort first, so its *.wants symlink goes away
+// and a running daemon terminates, exactly as Uninstall does. Only files with
+// the fleet's own prefix are ever touched. Returns the removed file names.
+func pruneStaleUnits(dir, fleetName string, keep map[string]bool, system bool) []string {
+	prefix := "fleet-" + fleetName + "-"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var pruned []string
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		if !strings.HasSuffix(name, ".service") && !strings.HasSuffix(name, ".timer") {
+			continue
+		}
+		if keep[name] {
+			continue
+		}
+		_ = stopUnit(name, system)
+		_ = disableUnit(name, system)
+		if err := os.Remove(filepath.Join(dir, name)); err == nil {
+			pruned = append(pruned, name)
+		}
+	}
+	return pruned
 }
 
 // Uninstall disables and removes units for a fleet.
